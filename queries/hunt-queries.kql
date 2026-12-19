@@ -1,0 +1,335 @@
+// Hunt - Broken Guardrail: KQL queries used in Microsoft Defender Advanced Hunting
+// Workspace: LAW-HuntPractice (The Cyber Range community threat hunt, Hard)
+// Custom tables: FexlerSysmonProcess_CL, FexlerSysmonNetwork_CL, FexlerSysmonFile_CL,
+//   FexlerSysmonFileCreate_CL, FexlerSecurityEvent_CL, FexlerSyslog_CL, FexlerLLMAgentLogs_CL,
+//   FexlerMCPToolCalls_CL, FexlerAzureActivity_CL, FexlerSigninLogs_CL, FexlerNTANetAnalytics_CL,
+//   FexlerNTAIpDetails_CL, FexlerFlowLog_CL, FexlerApacheAccess_CL, FexlerSecurityAlert_CL
+// Hunt window: 2026-10-10 16:00 UTC to 2026-10-12 23:59 UTC (set the portal time range to Last 60 days,
+//   because the logs were loaded into the workspace on Nov 24, 2026)
+//
+// Notes on the data:
+// - Event time is in OriginalTime. TimeGenerated is the load time, so filter and sort on OriginalTime.
+// - The FX-HELP01 Sysmon tables hold every event twice (two collection paths), so use distinct on the
+//   event fields instead of a raw count.
+// - The Sysmon collector drops semicolons, so command separators are missing from command lines.
+//
+// Sections follow the seven sections of the hunt.
+
+// =====================================================================
+// Section 1 - Command and control channel (far end, beacon processes, NSG rule)
+// =====================================================================
+
+// 1.1 Top outbound allowed flows by source, destination, and port.
+//     FX-HELP01 (10.20.8.10) stands out with steady traffic on port 8443 to 104.21.57.185 and 172.67.165.116.
+FexlerNTANetAnalytics_CL
+| where FlowDirection == "Outbound" and FlowStatus == "Allowed"
+| summarize Flows = sum(AllowedOutFlows), FirstSeen = min(OriginalTime), LastSeen = max(OriginalTime) by SrcIp, DestPublicIps, DestPort
+| top 20 by Flows desc
+
+// 1.2 Processes talking to those destinations or on port 8443 (DestinationHostname was blank here)
+FexlerSysmonNetwork_CL
+| where DestinationIp in ("104.21.57.185", "172.67.165.116") or DestinationPort == 8443
+| summarize Count = dcount(OriginalTime) by Computer, Image, DestinationIp, DestinationHostname, DestinationPort
+
+// 1.3 C2 domain in process command lines and syslog (found the Azure Run Command test to
+//     https://eu-central-1-aws.gov-trust.cloud:8443/api/v1/config)
+union FexlerSysmonProcess_CL, FexlerSyslog_CL
+| where tostring(pack_all()) has_any ("8443", "gov-trust", "104.21.57.185", "172.67.165.116")
+| take 25
+
+// 1.4 Separate Python processes on FX-HELP01 connecting on port 8443 (beacon fan-out).
+//     Use contains, not has: has matches whole tokens and skips /usr/bin/python3.12.
+FexlerSysmonNetwork_CL
+| where Computer == "FX-HELP01" and Image contains "python" and DestinationPort == 8443
+| summarize FirstSeen = min(OriginalTime), LastSeen = max(OriginalTime), Connections = dcount(OriginalTime) by ProcessId, ProcessGuid
+| order by FirstSeen asc
+
+// 1.5 Beacon interval: gaps between consecutive callbacks of the same process
+FexlerSysmonNetwork_CL
+| where Computer == "FX-HELP01" and Image contains "python" and DestinationPort == 8443
+| distinct ProcessId, OriginalTime
+| order by ProcessId asc, OriginalTime asc
+| extend PrevTime = prev(OriginalTime), PrevPid = prev(ProcessId)
+| where ProcessId == PrevPid
+| extend GapSec = datetime_diff("millisecond", OriginalTime, PrevTime) / 1000.0
+| summarize Count = count(), MinGap = min(GapSec), P25 = percentile(GapSec, 25), Median = percentile(GapSec, 50), Avg = avg(GapSec), P75 = percentile(GapSec, 75), MaxGap = max(GapSec)
+
+// 1.6 Command lines of the beacon processes (Base64-encoded Python stager)
+FexlerSysmonProcess_CL
+| where Computer == "FX-HELP01" and ProcessId in (9797, 44040, 60538)
+| distinct OriginalTime, ProcessId, ParentCommandLine, CommandLine
+
+// 1.7 NSG security rule changes early on Oct 11 (allow-vendor-egress on nsg-fx-dmz at 05:05:19 UTC,
+//     added by it.admin@fexler-logistics.co.uk from 107.189.26.194)
+FexlerAzureActivity_CL
+| where OriginalTime between (datetime(2026-10-11T04:30:00Z) .. datetime(2026-10-11T06:00:00Z))
+| where OperationNameValue contains "securityRules" or OperationNameValue contains "networkSecurityGroups"
+| order by OriginalTime asc
+
+// =====================================================================
+// Section 2 - Implant delivery and activity
+// =====================================================================
+
+// 2.1 Allowed C2 flows from FX-HELP01 on port 8443 before containment (29,710 allowed flows),
+//     and the denied flows after the containment rules
+FexlerNTANetAnalytics_CL
+| where SrcIp == "10.20.8.10" and DestPort == 8443 and FlowDirection == "Outbound"
+| where DestPublicIps contains "104.21.57.185" or DestPublicIps contains "172.67.165.116"
+| summarize AllowedFlows = sum(AllowedOutFlows), DeniedFlows = sum(DeniedOutFlows), Rows = count(), FirstSeen = min(OriginalTime), LastSeen = max(OriginalTime) by FlowStatus
+
+// 2.2 Azure Run Command calls on the morning of Oct 11 (caller and source IP show the hijacked session)
+FexlerAzureActivity_CL
+| where OriginalTime between (datetime(2026-10-11T05:00:00Z) .. datetime(2026-10-11T06:00:00Z))
+| where OperationNameValue contains "runCommand"
+| project OriginalTime, ActivityStatusValue, Caller, CallerIpAddress, ResourceId, OperationNameValue
+| order by OriginalTime asc
+
+// 2.3 All Run Command calls in the window, to separate the hijacked session (107.189.26.194)
+//     from the legitimate admin IP (20.94.143.77)
+FexlerAzureActivity_CL
+| where OperationNameValue contains "runCommand" and ActivityStatusValue == "Start"
+| project OriginalTime, Caller, CallerIpAddress, ResourceId
+| order by OriginalTime asc
+
+// 2.4 Azure Run Command download folders on FX-HELP01 (folder 386 launched the beacon, PID 9797)
+FexlerSysmonProcess_CL
+| where Computer == "FX-HELP01"
+| where CurrentDirectory contains "run-command/download/" or CommandLine contains "run-command/download/" or ParentCommandLine contains "run-command/download/"
+| extend Folder = extract(@"run-command/download/(\d+)", 1, strcat(CurrentDirectory, " ", CommandLine, " ", ParentCommandLine))
+| where isnotempty(Folder)
+| summarize FirstSeen = min(OriginalTime), LastSeen = max(OriginalTime), SampleCmd = any(CommandLine) by Folder
+| order by toint(Folder) asc
+
+// 2.5 PID 9797 and its parent PID 9795
+FexlerSysmonProcess_CL
+| where Computer == "FX-HELP01" and ProcessId in (9797, 9795)
+| distinct OriginalTime, ProcessId, ParentProcessId, CurrentDirectory, Image, CommandLine, ParentCommandLine
+| order by OriginalTime asc
+
+// 2.6 Startup and first child processes of beacon PID 9797
+//     (3 automated setup commands within 2 seconds, then operator tasking)
+FexlerSysmonProcess_CL
+| where Computer == "FX-HELP01"
+| where ProcessGuid == "{87af06b6-1e53-6acb-bd2f-700000000000}" or ParentProcessGuid == "{87af06b6-1e53-6acb-bd2f-700000000000}"
+| distinct OriginalTime, ProcessId, ParentProcessId, Image, CommandLine
+| order by OriginalTime asc
+| take 15
+
+// =====================================================================
+// Section 3 - AI chatbot guardrail abuse and password resets
+// =====================================================================
+
+// 3.1 MCP tool calls about resets or passwords (reset_account_password calls, gate_decision, gate_reason)
+FexlerMCPToolCalls_CL
+| where * contains "reset" or * contains "password"
+| order by OriginalTime asc
+
+// 3.2 Commands run by beacon PID 9797 against the chatbot, MCP, or LDAP
+FexlerSysmonProcess_CL
+| where Computer == "FX-HELP01" and ParentProcessGuid == "{87af06b6-1e53-6acb-bd2f-700000000000}"
+| where CommandLine contains "chat" or CommandLine contains "mcp" or CommandLine contains "reset" or CommandLine contains "password" or CommandLine contains "ldap"
+| distinct OriginalTime, ProcessId, CommandLine
+| order by OriginalTime asc
+
+// 3.3 LLM agent guardrail logs around the attacker's chatbot requests
+//     (gate_decision refused with cross_account_reset_without_authorisation_marker, and the
+//     FORMAT_ONLY ticket prefix check on SR-20261011)
+FexlerLLMAgentLogs_CL
+| where OriginalTime between (datetime(2026-10-11 13:15:00) .. datetime(2026-10-11 14:00:00))
+| sort by OriginalTime asc
+
+// 3.4 AD password reset attempts (EventID 4724) on FX-DC01
+//     p.davies 13:33:36 UTC, o.marshall 13:35:23 UTC, helpdesk 17:21:59 UTC (all by svc_helpbot)
+FexlerSecurityEvent_CL
+| where EventID in (4723, 4724)
+| sort by OriginalTime asc
+
+// 3.5 LDAPS and reset related commands on Oct 11
+FexlerSysmonProcess_CL
+| where OriginalTime between (datetime(2026-10-11 13:00:00) .. datetime(2026-10-11 23:59:59))
+| where CommandLine has_any ("ldaps", "636", "unicodePwd", "modify", "reset", "password", "passwd", "svc_helpbot")
+| distinct OriginalTime, Computer, ProcessId, ParentProcessId, Image, CommandLine
+| sort by OriginalTime asc
+
+// 3.6 Direct LDAPS reset script on FX-HELP01 around 17:21:59 UTC (/tmp/.rst.py, PID 50848)
+FexlerSysmonProcess_CL
+| where Computer has "FX-HELP01"
+| where OriginalTime between (datetime(2026-10-11 17:15:00) .. datetime(2026-10-11 17:25:00))
+| where CommandLine !contains "ldaps-machine-check.sh"
+| distinct OriginalTime, ProcessId, ParentProcessId, Image, CommandLine
+| sort by OriginalTime asc
+
+// =====================================================================
+// Section 4 - Lateral movement to the domain controller
+// =====================================================================
+
+// 4.1 First network logons (EventID 4624, Logon Type 3) as helpdesk from 10.20.8.10
+FexlerSecurityEvent_CL
+| where OriginalTime >= datetime(2026-10-11T17:21:00Z)
+| where EventID == 4624
+| where * has "helpdesk" and * has "10.20.8.10"
+| sort by OriginalTime asc
+| take 20
+
+// 4.2 Share access (EventID 5140, 5145) by helpdesk or from 10.20.8.10
+//     (IT-Admin, Finance$, SYSVOL, C:\LegacyShares, Groups.xml)
+FexlerSecurityEvent_CL
+| where OriginalTime >= datetime(2026-10-11T17:21:00Z)
+| where EventID in (5140, 5145)
+| where * has "helpdesk" or * has "10.20.8.10"
+| sort by OriginalTime asc
+| take 100
+
+// 4.3 NSG rule changes on Oct 11 (allow-smb-dmz on FX-DC01NSG at 17:32:43 UTC)
+FexlerAzureActivity_CL
+| where OriginalTime between (datetime(2026-10-11T00:00:00Z) .. datetime(2026-10-12T00:00:00Z))
+| where * contains "securityRules"
+| sort by OriginalTime asc
+| take 30
+
+// =====================================================================
+// Section 5 - Stolen service identity and Active Directory discovery
+// =====================================================================
+
+// 5.1 Hidden scripts run from /tmp/ on FX-HELP01
+//     (.ldap_check.py, .grp.py, .rdp.py, .da.py, .krb.py, .rst.py and others)
+FexlerSysmonProcess_CL
+| where Computer has "FX-HELP01"
+| where OriginalTime between (datetime(2026-10-11T04:00:00Z) .. datetime(2026-10-12T04:00:00Z))
+| where CommandLine contains "/tmp/."
+| distinct OriginalTime, ProcessId, ParentProcessId, Image, CommandLine, User
+| sort by OriginalTime asc
+
+// 5.2 LDAPS connections from FX-HELP01 to FX-DC01 (10.20.9.10, port 636)
+FexlerSysmonNetwork_CL
+| where Computer has "FX-HELP01" and DestinationPort == 636
+| distinct OriginalTime, ProcessId, Image, DestinationIp, DestinationPort, User
+| sort by OriginalTime asc
+
+// =====================================================================
+// Section 6 - Persistence
+// =====================================================================
+
+// 6.1 Cron, systemd, SSH key, and profile persistence on FX-HELP01
+//     (systemd-executor noise removed)
+FexlerSysmonProcess_CL
+| where Computer has "FX-HELP01"
+| where Image !has "systemd-executor"
+| where CommandLine has_any ("cron", "crontab", "azure-log-collector", "authorized_keys", "profile.d", "log-rotate", "azure-diag", "pkg-resources")
+| distinct OriginalTime, ProcessId, ParentProcessId, User, Image, CommandLine
+| sort by OriginalTime asc
+
+// 6.2 Syslog events for cron and persistence activity on FX-HELP01
+FexlerSyslog_CL
+| where Computer has "FX-HELP01"
+| where SyslogMessage has_any ("CRON", "cron", "log-rotate", "azure-diag", "azure-log-collector", "pkg-resources", "srv-2491", "gov-trust")
+| project OriginalTime, Facility, ProcessName, SyslogMessage
+| sort by OriginalTime asc
+
+// 6.3 Script files written to shared folders on FX-DC01 (\Shares\Public\IT-Inventory-Agent.bat)
+FexlerSysmonFileCreate_CL
+| where Computer has "FX-DC01"
+| where OriginalTime between (datetime(2026-10-11 13:00:00) .. datetime(2026-10-12 06:00:00))
+| where TargetFilename has_any ("Share", "Public", "SYSVOL", ".ps1", ".bat", ".cmd", ".vbs", ".py", ".sh", ".exe", ".hta", ".lnk")
+| project OriginalTime, Image, TargetFilename, User
+| sort by OriginalTime asc
+
+// =====================================================================
+// Section 7 - Password spraying, IMDS abuse, staging, containment, detection
+// =====================================================================
+
+// 7.1 Failed (4625) and successful (4624) logons on FX-DC01 from FX-HELP01 (10.20.8.10)
+//     Three spray rounds: 34 + 2 + 15 = 51 failures, 0 later successes for sprayed accounts
+FexlerSecurityEvent_CL
+| where Computer has "FX-DC01"
+| where EventID in (4624, 4625)
+| where IpAddress == "10.20.8.10"
+| project OriginalTime, EventID, TargetUserName, LogonType, Status, SubStatus, IpAddress
+| sort by OriginalTime asc
+
+// 7.2 Processes on FX-HELP01 mentioning IMDS, tokens, or Azure management endpoints
+FexlerSysmonProcess_CL
+| where Computer has "FX-HELP01"
+| where CommandLine has_any ("169.254.169.254", "metadata", "oauth2", "identity", "management.azure.com", "vault.azure.net")
+| distinct OriginalTime, ProcessId, ParentProcessId, Image, CommandLine, User
+| sort by OriginalTime asc
+
+// 7.3 Connections to IMDS (169.254.169.254), joined to the process command line
+//     PID 50200 and 50265 (inline curl), PID 50478 (/tmp/.az_enum.py), PID 50545 (/tmp/.az2.py)
+FexlerSysmonNetwork_CL
+| where Computer has "FX-HELP01"
+| where DestinationIp == "169.254.169.254"
+| where OriginalTime between (datetime(2026-10-11T04:00:00Z) .. datetime(2026-10-12T04:00:00Z))
+| where ProcessId !in (1830, 1932)
+| distinct OriginalTime, ProcessId, ProcessGuid, Image, User
+| join kind=leftouter (
+    FexlerSysmonProcess_CL
+    | where Computer has "FX-HELP01"
+    | distinct ProcessGuid, ParentProcessId, CommandLine
+  ) on ProcessGuid
+| project OriginalTime, ProcessId, ParentProcessId, Image, CommandLine, User
+| sort by OriginalTime asc
+
+// 7.4 Which of the four IMDS processes reached management.azure.com (4.150.240.10:443)
+FexlerSysmonNetwork_CL
+| where Computer has "FX-HELP01"
+| where ProcessId in (50200, 50265, 50478, 50545)
+| distinct OriginalTime, ProcessId, Image, DestinationIp, DestinationPort, DestinationHostname
+| sort by OriginalTime asc
+
+// 7.5 Host firewall entries for IMDS in syslog
+FexlerSyslog_CL
+| where Computer has "FX-HELP01"
+| where OriginalTime between (datetime(2026-10-11T17:11:00Z) .. datetime(2026-10-11T17:19:30Z))
+| where SyslogMessage has "169.254.169.254"
+| project OriginalTime, Facility, SeverityLevel, SyslogMessage
+| sort by OriginalTime asc
+
+// 7.6 NSG rule changes on the evening of Oct 11 (containment: deny-outbound-vnet at 20:15:29 UTC
+//     and deny-outbound-internet at 20:53:42 UTC on FX-HELP01-nsg)
+FexlerAzureActivity_CL
+| where OriginalTime between (datetime(2026-10-11T20:00:00Z) .. datetime(2026-10-12T00:00:00Z))
+| where OperationNameValue contains "securityRules"
+| order by OriginalTime asc
+
+// 7.7 Processes referencing the staged file, or children of beacon PID 9797, after 18:22:35 UTC
+FexlerSysmonProcess_CL
+| where Computer has "FX-HELP01"
+| where OriginalTime >= datetime(2026-10-11T18:22:35Z)
+| where CommandLine has "inv-report" or ParentProcessId == 9797
+| distinct OriginalTime, ProcessId, ParentProcessId, Image, CommandLine, User
+| sort by OriginalTime asc
+
+// 7.8 File events for /tmp/.inv-report.json (only the FileCreate, EventID 11, by PID 54546)
+union FexlerSysmonFileCreate_CL, FexlerSysmonFile_CL
+| where Computer has "FX-HELP01"
+| where TargetFilename has "inv-report"
+| distinct OriginalTime, EventID, ProcessId, Image, TargetFilename
+| sort by OriginalTime asc
+
+// 7.9 Outbound flows from FX-HELP01 after staging, through containment
+FexlerNTANetAnalytics_CL
+| where OriginalTime between (datetime(2026-10-11T18:20:00Z) .. datetime(2026-10-11T21:30:00Z))
+| where SrcIp == "10.20.8.10"
+| project OriginalTime, DestIp, DestPort, L7Protocol, FlowStatus, BytesSrcToDest, BytesDestToSrc, AllowedOutFlows, DeniedOutFlows
+| sort by OriginalTime asc
+
+// 7.10 C2 dwell time: first and last allowed C2 flow on port 8443 (14.72 hours)
+FexlerNTANetAnalytics_CL
+| where SrcIp == "10.20.8.10"
+| where DestPort == 8443
+| where FlowStatus == "Allowed"
+| summarize FirstAllowed = min(OriginalTime), LastAllowed = max(OriginalTime)
+| extend Hours = round(datetime_diff('minute', LastAllowed, FirstAllowed) / 60.0, 2)
+
+// 7.11 All EventID 4724 password resets
+FexlerSecurityEvent_CL
+| where EventID == 4724
+| project OriginalTime, Computer, SubjectUserName, TargetUserName
+| sort by OriginalTime asc
+
+// 7.12 PW-AD-0001 Sentinel alerts (first fired 14:12:34 UTC, 38m 58s after the first AI reset)
+FexlerSecurityAlert_CL
+| where AlertName has "PW-AD-0001"
+| project OriginalTime, AlertName, StartTime, EndTime
+| sort by OriginalTime asc
